@@ -5,3 +5,4 @@ __pycache__/
 *.session
 *.handoff
 *.local.json
+*.disposition-journal.jsonl

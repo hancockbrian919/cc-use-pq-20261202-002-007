@@ -24,13 +24,16 @@ def load(cx, delegation_id):
 
 def present(row, now):
     state = row["state"]
-    if state != "revoked" and now >= row["expires_at"]:
+    if state == "disposed":
+        state = "disposed"
+    elif state != "revoked" and now >= row["expires_at"]:
         state = "expired"
     return {
         "id": row["id"], "case_id": row["case_id"], "sponsor": row["sponsor"],
         "agent": row["agent"], "scopes": json.loads(row["scopes"]), "state": state,
         "created_at": row["created_at"], "expires_at": row["expires_at"],
         "accepted_at": row["accepted_at"], "revoked_at": row["revoked_at"],
+        "deidentified": state == "disposed",
     }
 
 
@@ -76,6 +79,8 @@ def accept(cx, now, actor, delegation_id):
     identity.require_recent_proof(cx, actor, now)
     case = cases.get_case(cx, row["case_id"])
     cases.editable(case, case["revision"])
+    if row["state"] == "disposed":
+        conflict("delegation_disposed", "委托已完成到期处置，不能再确认")
     if not row["enterprise_active"] or now >= row["expires_at"] or row["state"] == "revoked":
         conflict("delegation_inactive", "授权已经终止")
     if row["state"] == "active":
@@ -102,6 +107,9 @@ def revoke(cx, now, actor, delegation_id, data):
     cases.owner(cx, actor, cases.get_case(cx, row["case_id"]))
     identity.require_recent_proof(cx, actor, now)
     reason = label(data["reason"], "撤销原因", 240)
+    if row["state"] == "disposed":
+        # 处置是终态：重复撤权只回显处置结果，不得把 disposed 改回 revoked。
+        return present(row, now)
     if row["state"] != "revoked":
         change_to_revoked(cx, now, actor.person, row, reason)
     return present(load(cx, delegation_id), now)

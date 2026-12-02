@@ -1,9 +1,10 @@
 """明确业务操作的事务及认证边界。"""
 
 from dataclasses import asdict
+from pathlib import Path
 import time
 
-from . import audit, cases, delegations, evidence, handoffs, identity, receipts, registry, worklists
+from . import audit, cases, delegations, disposition, evidence, handoffs, identity, preservation, receipts, registry, worklists
 from .contracts import MAX_TIMESTAMP, Problem, exact_object, identifier, integer, missing, unauthorized
 
 
@@ -181,9 +182,57 @@ class Service:
     def audit_index(self, token, query):
         exact_object(query, optional=("after", "limit"))
         return self.authenticated(
-            token, lambda cx, now, actor: audit.events(
+            token,
+            lambda cx, now, actor: audit.events(
                 cx, actor, after=query.get("after", 0), limit=query.get("limit", 40),
+                redactions=disposition.redaction_map(cx),
             ),
+        )
+
+    def register_preservation(self, token, data):
+        return self.authenticated(
+            token, lambda cx, now, actor: preservation.register(cx, now, actor, data), write=True,
+        )
+
+    def release_preservation(self, token, preservation_id, data):
+        return self.authenticated(
+            token,
+            lambda cx, now, actor: preservation.release(cx, now, actor, preservation_id, data),
+            write=True,
+        )
+
+    def preservation_index(self, token, query):
+        exact_object(query, optional=("after", "limit"))
+        after = integer(query.get("after", 0), "游标", high=2**63 - 1)
+        limit = integer(query.get("limit", 40), "页大小", low=1, high=100)
+        return self.authenticated(
+            token,
+            lambda cx, now, actor: preservation.index(cx, now, actor, {"after": after, "limit": limit}),
+        )
+
+    def preservation_get(self, token, preservation_id, query):
+        exact_object(query)
+        preservation_id = identifier(preservation_id, "保全编号")
+        return self.authenticated(
+            token, lambda cx, now, actor: preservation.detail(cx, now, actor, preservation_id),
+        )
+
+    def plan_disposal(self, *, retention_seconds=disposition.DEFAULT_RETENTION_SECONDS, now=None):
+        retention = integer(retention_seconds, "保留期秒数", low=0, high=2**63 - 1)
+        current = self.now() if now is None else integer(now, "处置时间", high=MAX_TIMESTAMP)
+        with self.database.transaction() as cx:
+            return disposition.plan(cx, current, retention)
+
+    def dispose_due(self, *, retention_seconds=disposition.DEFAULT_RETENTION_SECONDS, now=None):
+        retention = integer(retention_seconds, "保留期秒数", low=0, high=2**63 - 1)
+        current = self.now() if now is None else integer(now, "处置时间", high=MAX_TIMESTAMP)
+        with self.database.transaction(write=True) as cx:
+            return disposition.sweep(cx, current, retention)
+
+    def reconcile_disposition_journal(self, journal_path, *, apply=True, now=None):
+        current = self.now() if now is None else integer(now, "复核时间", high=MAX_TIMESTAMP)
+        return disposition.reconcile_path(
+            self.database, current, Path(journal_path), self.key, apply=apply,
         )
 
     def sessions(self, token, query):

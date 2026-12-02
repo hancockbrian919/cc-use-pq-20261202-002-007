@@ -7,6 +7,29 @@ from .contracts import denied, fingerprint, integer, stable_json
 GENESIS = "0" * 64
 
 
+def redact_value(value, mapping):
+    """按 {已移除标识: 墓碑标识} 递归遮蔽投影数据，不改动审计链原行。"""
+    if isinstance(value, str):
+        return mapping.get(value, value)
+    if isinstance(value, list):
+        return [redact_value(item, mapping) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_value(item, mapping) for key, item in value.items()}
+    return value
+
+
+def mask_audit_item(item, mapping):
+    if not mapping:
+        return item
+    result = dict(item)
+    for field in ("actor", "subject"):
+        if result.get(field) in mapping:
+            result[field] = mapping[result[field]]
+    if "payload" in result:
+        result["payload"] = redact_value(result["payload"], mapping)
+    return result
+
+
 def event_fields(sequence, now, actor, case, event, subject, audience, payload):
     return {
         "sequence": sequence,
@@ -38,7 +61,7 @@ def append(cx, now, actor, event, subject, *, audience, case=None, payload=None)
     return sequence
 
 
-def events(cx, actor, *, after=0, limit=40):
+def events(cx, actor, *, after=0, limit=40, redactions=None):
     if actor.role not in {"controller", "auditor"}:
         denied("只有机构负责人或审计员可以查阅机构审计记录")
     after = integer(after, "游标", high=2**63 - 1)
@@ -50,8 +73,29 @@ def events(cx, actor, *, after=0, limit=40):
            ORDER BY v.audit_sequence LIMIT ?""",
         (actor.organisation, after, limit + 1),
     ).fetchall()
-    items = [dict(row) | {"payload": json.loads(row["payload"])} for row in rows[:limit]]
+    items = [
+        mask_audit_item(dict(row) | {"payload": json.loads(row["payload"])}, redactions or {})
+        for row in rows[:limit]
+    ]
     return {"items": items, "next_after": items[-1]["sequence"] if len(rows) > limit else None}
+
+
+def case_timeline(cx, case_ids, *, redactions=None, limit=500):
+    """保全核对用：按案件取完整审计经过；已处置单位的标识按台账遮蔽。"""
+    if not case_ids:
+        return []
+    placeholders = ",".join("?" for _ in case_ids)
+    rows = cx.execute(
+        f"""SELECT sequence, occurred_at, actor, case_id, event, subject, payload
+            FROM audit WHERE case_id IN ({placeholders})
+            ORDER BY sequence LIMIT ?""",
+        (*case_ids, limit),
+    ).fetchall()
+    mapping = redactions or {}
+    return [
+        mask_audit_item(dict(row) | {"payload": json.loads(row["payload"])}, mapping)
+        for row in rows
+    ]
 
 
 def verify(cx):

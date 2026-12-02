@@ -3,7 +3,7 @@
 import os
 import stat
 
-from . import audit, cases, handoffs, identity
+from . import audit, cases, disposition, handoffs, identity
 from .contracts import Problem, exact_object, identifier, integer, parse_json, reject
 
 MANIFEST_LIMIT = 1_048_576
@@ -107,4 +107,4 @@ def session_history(cx, now, principal, after, limit):
 
 def health(cx, now):
     counts = temporary_user_counts(cx, now)
-    return {"audit": audit.verify(cx), **counts}
+    return {"audit": audit.verify(cx), "dispositions": disposition.health(cx), **counts}

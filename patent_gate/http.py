@@ -65,6 +65,10 @@ ROUTES = (
     route("GET", "/v1/receipts", "receipt_index"),
     route("POST", "/v1/receipts/export", "export_receipts"),
     route("GET", "/v1/audit", "audit_index"),
+    route("POST", "/v1/preservations", "register_preservation", created=True),
+    route("GET", "/v1/preservations", "preservation_index"),
+    route("GET", f"/v1/preservations/{PATH_ID}", "preservation_get"),
+    route("POST", f"/v1/preservations/{PATH_ID}/release", "release_preservation"),
 )
 
 
@@ -194,7 +198,10 @@ class Handler(BaseHTTPRequestHandler):
             result = getattr(self.server.service, entry.operation)(*args, *arguments, data)
             return (201 if entry.created else 200), {"data": result}, None
         except Problem as exc:
-            return exc.status, {"error": {"code": exc.code, "message": exc.message}}, getattr(exc, "allow", None)
+            error = {"code": exc.code, "message": exc.message}
+            if exc.details is not None:
+                error["details"] = exc.details
+            return exc.status, {"error": error}, getattr(exc, "allow", None)
         except socket.timeout:
             return 408, {"error": {"code": "request_timeout", "message": "读取请求超时"}}, None
         except Exception as exc:

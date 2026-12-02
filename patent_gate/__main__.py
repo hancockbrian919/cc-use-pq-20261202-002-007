@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from . import demo, evidence, keyfile, recovery, registry
+from . import demo, disposition, evidence, keyfile, recovery, registry, trial
 from .contracts import Problem, stable_json
 from .http import Server
 from .service import Service
@@ -19,6 +19,8 @@ def arguments():
     parser = argparse.ArgumentParser(description="快维案件代理身份与交接服务")
     parser.add_argument("--db", type=Path, default=Path("patent-gate.sqlite3"), help="本地事务数据库")
     parser.add_argument("--key", type=Path, default=Path("patent-gate.signer"), help="本地签发密钥")
+    parser.add_argument("--journal", type=Path, default=None,
+                        help="可信处置日志（默认与数据库同目录的 .disposition-journal.jsonl）")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="创建数据库结构")
     commands.add_parser("create-key", help="新建独占签发密钥文件")
@@ -45,8 +47,20 @@ def arguments():
     restore = commands.add_parser("restore", help="从经过核验的快照恢复至新的本机文件")
     restore.add_argument("snapshot", type=Path)
     restore.add_argument("destination", type=Path)
+    restore.add_argument("--disposition-journal", type=Path, default=None,
+                          help="恢复后按可信处置日志重新施加已完成的去标识")
     bundle = commands.add_parser("verify-bundle", help="离线核对机构回执包")
     bundle.add_argument("bundle", type=Path)
+    dispose = commands.add_parser("dispose", help="到期处置未受理委托并去标识代理人资料")
+    dispose.add_argument("--retention-days", type=int, default=30,
+                         help="委托撤销/过期后须满的配置保留期天数（默认 30）")
+    dispose.add_argument("--now", type=int, default=None, help="合成/复核用当前 Unix 秒")
+    dispose.add_argument("--dry-run", action="store_true", help="只输出处置判断，不写入")
+    reconcile = commands.add_parser("reconcile-dispositions",
+                                    help="用可信处置日志复核并维持去标识结果")
+    reconcile.add_argument("--check", action="store_true", help="只校验和报告，不重新施加")
+    reconcile.add_argument("--now", type=int, default=None, help="合成/复核用当前 Unix 秒")
+    commands.add_parser("trial", help="在临时库中演示处置、保全、回执保留与备份恢复边界")
     commands.add_parser("demo", help="在临时数据库演示一次完整案件交接")
     return parser
 
@@ -54,11 +68,21 @@ def arguments():
 def serve(port, service):
     if not 0 <= port <= 65_535:
         raise Problem("invalid_port", "端口须为 0 至 65535 内的整数")
-    if not service.inspect()["audit"]["valid"]:
+    health = service.inspect()
+    if not health["audit"]["valid"]:
         raise Problem("audit_invalid", "审计链校验失败，请核对数据库后再启动")
+    if not health["dispositions"]["valid"]:
+        reasons = "；".join(f"{item['delegation']}:{item['reason']}" for item in health["dispositions"]["drift"])
+        raise Problem("disposition_drift", f"处置台账与去标识结果不一致，请先用 reconcile-dispositions 复核：{reasons}")
     with Server(port, service) as server:
         print(f"已监听 http://127.0.0.1:{server.server_port}", file=sys.stderr, flush=True)
         server.serve_forever()
+
+
+def journal_target(args, database):
+    if args.journal is not None:
+        return args.journal
+    return disposition.journal_path_for(database.path)
 
 
 def run(args):
@@ -67,6 +91,8 @@ def run(args):
         return {"key_path": str(args.key.absolute())}
     if args.command == "demo":
         return demo.run()
+    if args.command == "trial":
+        return trial.run()
     database = Database(args.db)
     if args.command == "init":
         database.initialize()
@@ -76,7 +102,12 @@ def run(args):
     if args.command == "verify-backup":
         return recovery.inspect(args.snapshot)
     if args.command == "restore":
-        return recovery.restore(args.snapshot, args.destination)
+        journal = args.disposition_journal
+        key = keyfile.load(args.key) if journal is not None else None
+        return recovery.restore(
+            args.snapshot, args.destination,
+            disposition_journal=journal, key=key,
+        )
     if args.command == "verify-bundle":
         return evidence.verify(keyfile.load(args.key), registry.manifest(args.bundle))
     service = Service(database, keyfile.load(args.key))
@@ -97,6 +128,31 @@ def run(args):
         return service.inspect()
     if args.command == "cleanup":
         return service.cleanup()
+    if args.command == "dispose":
+        if args.retention_days < 0:
+            raise Problem("invalid_retention", "保留期天数须为非负整数")
+        retention = args.retention_days * 86_400
+        journal_path = journal_target(args, database)
+        if args.dry_run:
+            return service.plan_disposal(retention_seconds=retention, now=args.now)
+        report = service.dispose_due(retention_seconds=retention, now=args.now)
+        records = [item["journal_record"] for item in report["disposed"]]
+        written = disposition.append_journal(journal_path, service.key, records) if records else 0
+        return {
+            "retention_days": args.retention_days,
+            "checked": report["checked"],
+            "disposed": [{k: v for k, v in item.items() if k != "journal_record"}
+                         for item in report["disposed"]],
+            "skipped": report["skipped"],
+            "journal_path": str(Path(journal_path).absolute()),
+            "journal_entries_appended": written,
+            "audit_valid": service.inspect()["audit"]["valid"],
+        }
+    if args.command == "reconcile-dispositions":
+        journal_path = journal_target(args, database)
+        return service.reconcile_disposition_journal(
+            journal_path, apply=not args.check, now=args.now,
+        )
     if args.command == "serve":
         return serve(args.port, service)
     raise RuntimeError("未知命令")
@@ -111,7 +167,8 @@ def main(argv=None):
         result = run(args)
         if result is not None:
             print(stable_json(result))
-            if ((args.command == "inspect" and not result["audit"]["valid"])
+            if ((args.command == "inspect" and (not result["audit"]["valid"]
+                                                or not result["dispositions"]["valid"]))
                     or (args.command == "verify-bundle" and not result["valid"])):
                 return 3
         return 0

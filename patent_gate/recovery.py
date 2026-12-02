@@ -9,7 +9,7 @@ import stat
 from tempfile import NamedTemporaryFile
 import time
 
-from . import audit
+from . import audit, disposition
 from .contracts import Problem, integer
 from .storage import Database, VERSION
 
@@ -53,9 +53,10 @@ def inspect(path):
         chain = audit.verify(connection)
         if not chain["valid"]:
             raise Problem("snapshot_audit", "快照未通过审计链校验")
+        ledger = disposition.health(connection)
         counts = {
             table: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("cases", "receipts", "people")
+            for table in ("cases", "receipts", "people", "preservations", "dispositions")
         }
     checksum = hash_file(snapshot)
     after = regular_private_file(snapshot)
@@ -63,7 +64,7 @@ def inspect(path):
         raise Problem("snapshot_changed", "快照在检查过程中发生变化")
     return {
         "version": version, "bytes": after.st_size, "sha256": checksum,
-        "audit": chain, "counts": counts,
+        "audit": chain, "dispositions": ledger, "counts": counts,
     }
 
 
@@ -136,10 +137,11 @@ def freeze_restored_authority(staged, now):
                          audience=(row["id"],), payload={"fresh_authority_required": True})
 
 
-def restore(snapshot, destination, *, now=None):
+def restore(snapshot, destination, *, now=None, disposition_journal=None, key=None):
     source_path = Path(snapshot).absolute()
     original = inspect(source_path)
     restore_time = integer(int(time.time()) if now is None else now, "恢复时间")
+    outcome = {}
 
     def populate(staged):
         with closing(sqlite3.connect(
@@ -153,5 +155,14 @@ def restore(snapshot, destination, *, now=None):
             raise Problem("snapshot_changed", "快照在恢复过程中发生变化")
 
         freeze_restored_authority(staged, restore_time)
+        if disposition_journal is not None:
+            if not isinstance(key, bytes) or len(key) != 32:
+                raise Problem("disposition_key_required", "按处置日志复核需要与数据库分开保管的 32 字节签发密钥")
+            outcome["reconciliation"] = disposition.reconcile_path(
+                Database(staged), restore_time, Path(disposition_journal), key, apply=True,
+            )
 
-    return publish_new(destination, populate) | {"fresh_authority_required": True}
+    report = publish_new(destination, populate) | {"fresh_authority_required": True}
+    if "reconciliation" in outcome:
+        report["disposition_reconciliation"] = outcome["reconciliation"]
+    return report

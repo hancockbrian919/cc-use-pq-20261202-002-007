@@ -6,7 +6,7 @@ import sqlite3
 
 from .contracts import Problem
 
-VERSION = 1
+VERSION = 2
 SCHEMA = """
 CREATE TABLE organisations (
     id TEXT PRIMARY KEY,
@@ -75,7 +75,7 @@ CREATE TABLE delegations (
     sponsor TEXT NOT NULL REFERENCES people(id),
     agent TEXT NOT NULL REFERENCES people(id),
     scopes TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('offered','active','revoked')),
+    state TEXT NOT NULL CHECK (state IN ('offered','active','revoked','disposed')),
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
     accepted_at INTEGER,
@@ -157,6 +157,44 @@ CREATE TABLE audit_audience (
     organisation TEXT NOT NULL REFERENCES organisations(id),
     PRIMARY KEY(organisation, audit_sequence)
 ) WITHOUT ROWID;
+CREATE TABLE preservations (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    organisation TEXT NOT NULL REFERENCES organisations(id),
+    actor TEXT NOT NULL REFERENCES people(id),
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+    released_at INTEGER,
+    release_reason TEXT
+);
+CREATE INDEX preservations_by_org ON preservations(organisation, released_at, expires_at);
+CREATE TABLE preservation_cases (
+    preservation TEXT NOT NULL REFERENCES preservations(id),
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    PRIMARY KEY (preservation, case_id)
+) WITHOUT ROWID;
+CREATE TABLE dispositions (
+    id TEXT PRIMARY KEY,
+    delegation TEXT NOT NULL UNIQUE REFERENCES delegations(id),
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    enterprise TEXT NOT NULL REFERENCES organisations(id),
+    agency_organisation TEXT NOT NULL REFERENCES organisations(id),
+    original_agent TEXT NOT NULL REFERENCES people(id),
+    tombstone TEXT NOT NULL UNIQUE REFERENCES people(id),
+    link_digest TEXT NOT NULL,
+    removed_handoffs INTEGER NOT NULL,
+    invalidated_credentials INTEGER NOT NULL,
+    retention_seconds INTEGER NOT NULL,
+    basis_at INTEGER NOT NULL,
+    disposed_at INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    journal_seq INTEGER,
+    journal_head TEXT,
+    audit_sequence INTEGER REFERENCES audit(sequence),
+    payload TEXT NOT NULL
+);
+CREATE INDEX dispositions_by_case ON dispositions(case_id);
 CREATE TRIGGER receipts_no_update BEFORE UPDATE ON receipts
 BEGIN SELECT RAISE(ABORT, 'receipt is immutable'); END;
 CREATE TRIGGER receipts_no_delete BEFORE DELETE ON receipts
@@ -166,6 +204,84 @@ BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
 CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
 """
+
+# 第 007 题：未受理委托到期处置与保全。delegations.state 增加 disposed 终态，
+# 并新增保全登记与处置台账；旧库在同一事务内重建 delegations 表。
+MIGRATION_V1_TO_V2 = """
+CREATE TABLE delegations_new (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    sponsor TEXT NOT NULL REFERENCES people(id),
+    agent TEXT NOT NULL REFERENCES people(id),
+    scopes TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('offered','active','revoked','disposed')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+    accepted_at INTEGER,
+    revoked_at INTEGER,
+    revoke_reason TEXT
+);
+INSERT INTO delegations_new (id, case_id, sponsor, agent, scopes, state, created_at, expires_at,
+                             accepted_at, revoked_at, revoke_reason)
+SELECT id, case_id, sponsor, agent, scopes, state, created_at, expires_at,
+       accepted_at, revoked_at, revoke_reason FROM delegations;
+DROP TABLE delegations;
+ALTER TABLE delegations_new RENAME TO delegations;
+CREATE INDEX delegation_by_case ON delegations(case_id, state, expires_at);
+CREATE INDEX delegation_by_agent ON delegations(agent, state, expires_at);
+CREATE UNIQUE INDEX delegation_unclosed ON delegations(case_id, agent)
+WHERE state IN ('offered','active');
+CREATE TABLE preservations (
+    sequence INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    organisation TEXT NOT NULL REFERENCES organisations(id),
+    actor TEXT NOT NULL REFERENCES people(id),
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+    released_at INTEGER,
+    release_reason TEXT
+);
+CREATE INDEX preservations_by_org ON preservations(organisation, released_at, expires_at);
+CREATE TABLE preservation_cases (
+    preservation TEXT NOT NULL REFERENCES preservations(id),
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    PRIMARY KEY (preservation, case_id)
+) WITHOUT ROWID;
+CREATE TABLE dispositions (
+    id TEXT PRIMARY KEY,
+    delegation TEXT NOT NULL UNIQUE REFERENCES delegations(id),
+    case_id TEXT NOT NULL REFERENCES cases(id),
+    enterprise TEXT NOT NULL REFERENCES organisations(id),
+    agency_organisation TEXT NOT NULL REFERENCES organisations(id),
+    original_agent TEXT NOT NULL REFERENCES people(id),
+    tombstone TEXT NOT NULL UNIQUE REFERENCES people(id),
+    link_digest TEXT NOT NULL,
+    removed_handoffs INTEGER NOT NULL,
+    invalidated_credentials INTEGER NOT NULL,
+    retention_seconds INTEGER NOT NULL,
+    basis_at INTEGER NOT NULL,
+    disposed_at INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    journal_seq INTEGER,
+    journal_head TEXT,
+    audit_sequence INTEGER REFERENCES audit(sequence),
+    payload TEXT NOT NULL
+);
+CREATE INDEX dispositions_by_case ON dispositions(case_id);
+"""
+
+
+def execute_script_statements(connection, script):
+    """按完整语句逐条执行，避免 executescript 的隐式提交。"""
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            connection.execute(statement)
+            statement = ""
+    if statement.strip():
+        connection.execute(statement)
 
 
 class Database:
@@ -187,21 +303,27 @@ class Database:
         return connection
 
     def initialize(self):
-        connection = self.connect(create=True)
+        # 迁移需要重建被外键引用的 delegations 表，初始化连接关闭外键强制；
+        # 业务连接仍统一开启 foreign_keys。
+        connection = sqlite3.connect(
+            f"{self.path.as_uri()}?mode=rwc", uri=True,
+            timeout=self.timeout, isolation_level=None,
+        )
+        connection.row_factory = sqlite3.Row
         try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("PRAGMA trusted_schema = OFF")
             connection.execute("PRAGMA journal_mode = WAL")
             # executescript 在版本检查前单独完成，避免隐式提交已取得的锁。
             connection.execute("BEGIN IMMEDIATE")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, VERSION):
+            if version not in (0, 1, VERSION):
                 raise RuntimeError(f"不支持数据库版本 {version}")
             if version == 0:
-                statement = ""
-                for line in SCHEMA.splitlines():
-                    statement += line + "\n"
-                    if sqlite3.complete_statement(statement):
-                        connection.execute(statement)
-                        statement = ""
+                execute_script_statements(connection, SCHEMA)
+                connection.execute(f"PRAGMA user_version = {VERSION}")
+            elif version == 1:
+                execute_script_statements(connection, MIGRATION_V1_TO_V2)
                 connection.execute(f"PRAGMA user_version = {VERSION}")
             connection.commit()
         finally:
